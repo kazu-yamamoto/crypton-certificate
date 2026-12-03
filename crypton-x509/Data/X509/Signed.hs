@@ -43,10 +43,9 @@ module Data.X509.Signed (
 
 import Control.Arrow (first)
 import Data.ASN1.BinaryEncoding
-import qualified Data.ASN1.BinaryEncoding.Raw as Raw (toByteString)
+import Data.Bits (shiftL, (.&.), (.|.))
 import Data.ASN1.BitArray
 import Data.ASN1.Encoding
-import Data.ASN1.Stream
 import Data.ASN1.Types
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
@@ -166,43 +165,150 @@ decodeSignedObject
     :: (Show a, Eq a, ASN1Object a)
     => ByteString
     -> Either String (SignedExact a)
-decodeSignedObject b = either Left parseSigned $ safeDecode $ decodeASN1Repr' BER b
+decodeSignedObject b = either Left parseSigned $ safeDecode $ decodeASN1' BER b
   where
-    -- the following implementation is very inefficient.
-    -- uses reverse and containing, move to a better solution eventually
-    parseSigned l = case getConstructedEndRepr l of
+    parseSigned l = case splitValue l of
         (outer, []) -> onSequence outer $ \l2 ->
-            let (objRepr, rem1) = getConstructedEndRepr l2
-                (sigAlgSeq, rem2) = getConstructedEndRepr rem1
-                (sigSeq, rem3) = getConstructedEndRepr rem2
-                obj = onSequence objRepr (fromASN1 . map fst)
-             in case (obj, map fst sigSeq) of
+            let (objSeq, rem1) = splitValue l2
+                (sigAlgSeq, rem2) = splitValue rem1
+                (sigSeq, rem3) = splitValue rem2
+                obj = onSequence objSeq fromASN1
+             in case (obj, sigSeq) of
                     _ | not (null rem3) -> Left "signed object error: trailing data"
                     (Right (o, []), [BitString signature]) ->
-                        let rawObj = Raw.toByteString $ concatMap snd objRepr
-                         in case fromASN1 $ map fst sigAlgSeq of
-                                Left err -> Left ("signed object error sigalg: " ++ err)
-                                Right (sigAlg, []) ->
-                                    let signed =
-                                            Signed
-                                                { signedObject = o
-                                                , signedAlg = sigAlg
-                                                , signedSignature = bitArrayGetData signature
-                                                }
-                                     in Right $
-                                            SignedExact
-                                                { getSigned = signed
-                                                , exactObjectRaw = rawObj
-                                                , encodeSignedObject = b
-                                                }
-                                Right _ -> Left "signed object error sigalg: trailing data"
+                        case fromASN1 sigAlgSeq of
+                            Left err -> Left ("signed object error sigalg: " ++ err)
+                            Right (sigAlg, []) ->
+                                let signed =
+                                        Signed
+                                            { signedObject = o
+                                            , signedAlg = sigAlg
+                                            , signedSignature = bitArrayGetData signature
+                                            }
+                                 in case signedBytes b of
+                                        Just rawObj ->
+                                            Right $
+                                                SignedExact
+                                                    { getSigned = signed
+                                                    , exactObjectRaw = rawObj
+                                                    , encodeSignedObject = b
+                                                    }
+                                        Nothing -> Left "signed object error: invalid encoding"
+                            Right _ -> Left "signed object error sigalg: trailing data"
                     (Right (_, []), _) -> Left "signed object error: invalid signature"
                     (Right (_, remObj), _) ->
                         Left $ ("signed object error: remaining stream in object: " ++ show remObj)
                     (Left err, _) -> Left $ ("signed object error: " ++ err)
         _ -> Left "signed object error: trailing data"
-    onSequence ((Start Sequence, _) : l) f =
+    onSequence (Start Sequence : l) f =
         case reverse l of
-            ((End Sequence, _) : l2) -> f $ reverse l2
+            (End Sequence : l2) -> f $ reverse l2
             _ -> Left "signed object error: invalid sequence"
     onSequence _ _ = Left "signed object error: expecting a sequence"
+
+-- | The first value of a list, with all its contents if it starts a
+-- construction, and the rest of the list.
+splitValue :: [ASN1] -> ([ASN1], [ASN1])
+splitValue [] = ([], [])
+splitValue (x@(Start _) : xs) = (x : takeValues 1 xs, dropValues 1 xs)
+  where
+    takeValues :: Int -> [ASN1] -> [ASN1]
+    takeValues 0 _ = []
+    takeValues _ [] = []
+    takeValues i (y : ys) = y : takeValues (depth i y) ys
+    dropValues :: Int -> [ASN1] -> [ASN1]
+    dropValues 0 ys = ys
+    dropValues _ [] = []
+    dropValues i (y : ys) = dropValues (depth i y) ys
+    depth i (Start _) = i + 1
+    depth i (End _) = i - 1
+    depth i _ = i
+splitValue (x : xs) = ([x], xs)
+
+-- | The bytes of the signed object, as received: the header and contents of
+-- the first value inside the outer construction of an encoding that
+-- 'decodeASN1'' accepted with BER.
+--
+-- The headers are read as the decoder reads them: an end-of-contents is any
+-- universal header with tag 0, its length is ignored, and outside any
+-- construction it is skipped.
+signedBytes :: ByteString -> Maybe ByteString
+signedBytes b = do
+    start <- outerContents 0
+    end <- valueEnd start
+    if end >= start && end <= B.length b
+        then Just (B.take (end - start) (B.drop start b))
+        else Nothing
+  where
+    outerContents i = do
+        h <- header i
+        if isEOC h then outerContents (hdrEnd h) else Just (hdrEnd h)
+
+    valueEnd i = do
+        h <- header i
+        let j = hdrEnd h
+        case hdrLength h of
+            Nothing
+                | hdrConstructed h -> contentsEnd j
+                | otherwise -> Nothing
+            Just n
+                | hdrConstructed h -> if n >= 0 then Just (j + n) else Nothing
+                -- A primitive length that does not fit an Int is read as
+                -- empty contents.
+                | n <= 0 -> Just j
+                | otherwise -> Just (j + n)
+
+    -- The end of indefinite-length contents starting at i: after the
+    -- end-of-contents header that closes them.
+    contentsEnd i
+        | i >= B.length b = Nothing
+        | otherwise = do
+            h <- header i
+            if isEOC h then Just (hdrEnd h) else valueEnd i >>= contentsEnd
+
+    isEOC h = hdrUniversal h && hdrTag h == 0
+
+    header :: Int -> Maybe Header
+    header i = do
+        w <- byte i
+        let universal = w < 0x40
+            constructed = w .&. 0x20 /= 0
+        if w .&. 0x1f /= 0x1f
+            then len universal (fromIntegral (w .&. 0x1f)) constructed (i + 1)
+            else do
+                t <- byte (i + 1)
+                if t == 0x80 then Nothing else longTag universal constructed 0 (i + 1)
+    longTag universal constructed acc i = do
+        t <- byte i
+        let acc' = (acc `shiftL` 7) + fromIntegral (t .&. 0x7f)
+        if t .&. 0x80 /= 0
+            then longTag universal constructed acc' (i + 1)
+            else len universal acc' constructed (i + 1)
+    len universal tag constructed i = do
+        l <- byte i
+        let hdr = Header universal tag constructed
+        case l of
+            _ | l < 0x80 -> Just (hdr (Just (fromIntegral l)) (i + 1))
+            0x80 -> Just (hdr Nothing (i + 1))
+            _ -> do
+                let k = fromIntegral (l .&. 0x7f)
+                if k > B.length b - (i + 1)
+                    then Nothing
+                    else
+                        Just $
+                            hdr
+                                (Just (B.foldl' (\a x -> (a `shiftL` 8) .|. fromIntegral x) 0 (B.take k (B.drop (i + 1) b))))
+                                (i + 1 + k)
+    byte i
+        | i < B.length b = Just (B.index b i)
+        | otherwise = Nothing
+
+-- | A header: universal class, tag, constructed, length ('Nothing' for an
+-- indefinite length), and the position after it.
+data Header = Header
+    { hdrUniversal :: !Bool
+    , hdrTag :: !Int
+    , hdrConstructed :: !Bool
+    , hdrLength :: !(Maybe Int)
+    , hdrEnd :: !Int
+    }
