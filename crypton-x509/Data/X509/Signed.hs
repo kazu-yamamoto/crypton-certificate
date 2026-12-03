@@ -168,39 +168,55 @@ decodeSignedObject
     -> Either String (SignedExact a)
 decodeSignedObject b = either Left parseSigned $ safeDecode $ decodeASN1' BER b
   where
-    parseSigned l = case splitValue l of
-        (outer, []) -> onSequence outer $ \l2 ->
-            let (objSeq, rem1) = splitValue l2
-                (sigAlgSeq, rem2) = splitValue rem1
-                (sigSeq, rem3) = splitValue rem2
-                obj = onSequence objSeq fromASN1
-             in case (obj, sigSeq) of
-                    _ | not (null rem3) -> Left "signed object error: trailing data"
-                    (Right (o, []), [BitString signature]) ->
-                        case fromASN1 sigAlgSeq of
-                            Left err -> Left ("signed object error sigalg: " ++ err)
-                            Right (sigAlg, []) ->
-                                let signed =
-                                        Signed
-                                            { signedObject = o
-                                            , signedAlg = sigAlg
-                                            , signedSignature = bitArrayGetData signature
+    parseSigned l = case l of
+        -- The common case, a SEQUENCE of a SEQUENCE and two more values,
+        -- read without copying the outer SEQUENCE: the decoder's values are
+        -- balanced, every Start having a matching End of the same type, so
+        -- an End where a value is expected is the outer SEQUENCE's.
+        Start Sequence : xs
+            | null (dropValues 1 xs)
+            , Start Sequence : ys <- xs ->
+                let (sigAlgSeq, rem2) = splitIn (dropValues 1 ys)
+                    (sigSeq, rem3) = splitIn rem2
+                 in parts
+                        (fromASN1 (contents ys))
+                        sigAlgSeq
+                        sigSeq
+                        (case rem3 of [End _] -> True; _ -> False)
+        _ -> case splitValue l of
+            (outer, []) -> onSequence outer $ \l2 ->
+                let (objSeq, rem1) = splitValue l2
+                    (sigAlgSeq, rem2) = splitValue rem1
+                    (sigSeq, rem3) = splitValue rem2
+                 in parts (onSequence objSeq fromASN1) sigAlgSeq sigSeq (null rem3)
+            _ -> Left "signed object error: trailing data"
+    parts obj sigAlgSeq sigSeq noTrailing =
+        case (obj, sigSeq) of
+            _ | not noTrailing -> Left "signed object error: trailing data"
+            (Right (o, []), [BitString signature]) ->
+                case fromASN1 sigAlgSeq of
+                    Left err -> Left ("signed object error sigalg: " ++ err)
+                    Right (sigAlg, []) ->
+                        let signed =
+                                Signed
+                                    { signedObject = o
+                                    , signedAlg = sigAlg
+                                    , signedSignature = bitArrayGetData signature
+                                    }
+                         in case signedBytes b of
+                                Just rawObj ->
+                                    Right $
+                                        SignedExact
+                                            { getSigned = signed
+                                            , exactObjectRaw = rawObj
+                                            , encodeSignedObject = b
                                             }
-                                 in case signedBytes b of
-                                        Just rawObj ->
-                                            Right $
-                                                SignedExact
-                                                    { getSigned = signed
-                                                    , exactObjectRaw = rawObj
-                                                    , encodeSignedObject = b
-                                                    }
-                                        Nothing -> Left "signed object error: invalid encoding"
-                            Right _ -> Left "signed object error sigalg: trailing data"
-                    (Right (_, []), _) -> Left "signed object error: invalid signature"
-                    (Right (_, remObj), _) ->
-                        Left $ ("signed object error: remaining stream in object: " ++ show remObj)
-                    (Left err, _) -> Left $ ("signed object error: " ++ err)
-        _ -> Left "signed object error: trailing data"
+                                Nothing -> Left "signed object error: invalid encoding"
+                    Right _ -> Left "signed object error sigalg: trailing data"
+            (Right (_, []), _) -> Left "signed object error: invalid signature"
+            (Right (_, remObj), _) ->
+                Left $ ("signed object error: remaining stream in object: " ++ show remObj)
+            (Left err, _) -> Left $ ("signed object error: " ++ err)
     onSequence (Start Sequence : l) f =
         case reverse l of
             (End Sequence : l2) -> f $ reverse l2
@@ -212,19 +228,39 @@ decodeSignedObject b = either Left parseSigned $ safeDecode $ decodeASN1' BER b
 splitValue :: [ASN1] -> ([ASN1], [ASN1])
 splitValue [] = ([], [])
 splitValue (x@(Start _) : xs) = (x : takeValues 1 xs, dropValues 1 xs)
-  where
-    takeValues :: Int -> [ASN1] -> [ASN1]
-    takeValues 0 _ = []
-    takeValues _ [] = []
-    takeValues i (y : ys) = y : takeValues (depth i y) ys
-    dropValues :: Int -> [ASN1] -> [ASN1]
-    dropValues 0 ys = ys
-    dropValues _ [] = []
-    dropValues i (y : ys) = dropValues (depth i y) ys
-    depth i (Start _) = i + 1
-    depth i (End _) = i - 1
-    depth i _ = i
 splitValue (x : xs) = ([x], xs)
+
+-- | As 'splitValue', for a list that ends with the 'End' of the
+-- construction it is in: that 'End' is not a value.
+splitIn :: [ASN1] -> ([ASN1], [ASN1])
+splitIn xs@(End _ : _) = ([], xs)
+splitIn xs = splitValue xs
+
+-- | The values up to and including the 'End' that closes @i@ open
+-- constructions.
+takeValues :: Int -> [ASN1] -> [ASN1]
+takeValues 0 _ = []
+takeValues _ [] = []
+takeValues i (y : ys) = y : takeValues (depth i y) ys
+
+-- | The values before the 'End' that closes the construction they are in.
+contents :: [ASN1] -> [ASN1]
+contents = go (0 :: Int)
+  where
+    go _ [] = []
+    go 0 (End _ : _) = []
+    go i (y : ys) = y : go (depth i y) ys
+
+-- | The values after the 'End' that closes @i@ open constructions.
+dropValues :: Int -> [ASN1] -> [ASN1]
+dropValues 0 ys = ys
+dropValues _ [] = []
+dropValues i (y : ys) = dropValues (depth i y) ys
+
+depth :: Int -> ASN1 -> Int
+depth i (Start _) = i + 1
+depth i (End _) = i - 1
+depth i _ = i
 
 -- | The bytes of the signed object, as received: the header and contents of
 -- the first value inside the outer construction of an encoding that
