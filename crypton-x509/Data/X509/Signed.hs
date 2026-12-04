@@ -42,11 +42,12 @@ module Data.X509.Signed (
 ) where
 
 import Control.Arrow (first)
+import Control.Monad (guard)
 import Data.ASN1.BinaryEncoding
-import Data.Bits (shiftL, (.&.), (.|.))
 import Data.ASN1.BitArray
 import Data.ASN1.Encoding
 import Data.ASN1.Types
+import Data.Bits (shiftL, (.&.), (.|.))
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as B
 import Data.X509.AlgorithmIdentifier
@@ -229,20 +230,52 @@ splitValue (x : xs) = ([x], xs)
 -- the first value inside the outer construction of an encoding that
 -- 'decodeASN1'' accepted with BER.
 --
--- The headers are read as the decoder reads them: an end-of-contents is any
--- universal header with tag 0, its length is ignored, and outside any
--- construction it is skipped.
+-- The signed object is read as the decoder reads it.  Everything else is
+-- not covered by the signature, so it must be in DER: the outer SEQUENCE
+-- covering the whole input, the signature algorithm, and the signature
+-- BIT STRING with no unused bits.
 signedBytes :: ByteString -> Maybe ByteString
 signedBytes b = do
-    start <- outerContents 0
+    (0x30, start, outerEnd) <- derHeader 0
+    guard (outerEnd == B.length b)
     end <- valueEnd start
-    if end >= start && end <= B.length b
-        then Just (B.take (end - start) (B.drop start b))
-        else Nothing
+    guard (end >= start && end <= outerEnd)
+    algEnd <- derValue end
+    (0x03, sigStart, sigEnd) <- derHeader algEnd
+    guard (sigEnd == outerEnd && sigStart < sigEnd && B.index b sigStart == 0)
+    Just (B.take (end - start) (B.drop start b))
   where
-    outerContents i = do
-        h <- header i
-        if isEOC h then outerContents (hdrEnd h) else Just (hdrEnd h)
+    -- A DER header at i: identifier octet, start and end of contents.
+    derHeader i = do
+        w <- byte i
+        guard (w .&. 0x1f /= 0x1f)
+        (n, j) <- derLength (i + 1)
+        guard (n <= B.length b - j)
+        Just (w, j, j + n)
+
+    -- A definite length in its shortest form, at most 4 octets.
+    derLength i = do
+        l <- byte i
+        if l < 0x80
+            then Just (fromIntegral l, i + 1)
+            else do
+                let k = fromIntegral (l .&. 0x7f)
+                guard (k >= 1 && k <= 4 && k <= B.length b - (i + 1))
+                let ls = B.take k (B.drop (i + 1) b)
+                    n = B.foldl' (\a x -> (a `shiftL` 8) .|. fromIntegral x) 0 ls
+                guard (if k == 1 then n >= 0x80 else B.head ls /= 0)
+                Just (n, i + 1 + k)
+
+    -- The end of a DER value at i.
+    derValue i = do
+        (w, j, e) <- derHeader i
+        if w .&. 0x20 /= 0 then derContents j e else Just e
+    derContents j e
+        | j == e = Just e
+        | otherwise = do
+            k <- derValue j
+            guard (k <= e)
+            derContents k e
 
     valueEnd i = do
         h <- header i
@@ -297,7 +330,13 @@ signedBytes b = do
                     else
                         Just $
                             hdr
-                                (Just (B.foldl' (\a x -> (a `shiftL` 8) .|. fromIntegral x) 0 (B.take k (B.drop (i + 1) b))))
+                                ( Just
+                                    ( B.foldl'
+                                        (\a x -> (a `shiftL` 8) .|. fromIntegral x)
+                                        0
+                                        (B.take k (B.drop (i + 1) b))
+                                    )
+                                )
                                 (i + 1 + k)
     byte i
         | i < B.length b = Just (B.index b i)

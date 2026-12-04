@@ -26,10 +26,13 @@ import Data.ASN1.BinaryEncoding (DER (..))
 import Data.ASN1.BitArray (toBitArray)
 import Data.ASN1.Encoding (decodeASN1', encodeASN1')
 import Data.ASN1.Types
+import Data.Bits (shiftR, (.|.))
+import qualified Data.Bits as Bits
 import Data.ByteArray (convert)
 import Data.List (isInfixOf, nub, sort)
 import Data.Maybe (fromJust)
 import Data.Proxy (Proxy (..))
+import Data.Word (Word8)
 import Data.X509
 import Data.X509.EC (ecPubKeyCurveName)
 
@@ -719,6 +722,17 @@ property_lazy_decode_error =
 modifiedCertificate :: ([ASN1] -> [ASN1]) -> Either String SignedCertificate
 modifiedCertificate f = decodeSignedCertificate $ encodeASN1' DER $ f asn1
   where
+    asn1 = either (error . show) id $ decodeASN1' DER sampleCertificate
+
+-- | A DER certificate with a dummy signature.
+sampleCertificate :: B.ByteString
+sampleCertificate =
+    encodeSignedObject $
+        fst $
+            objectToSignedExact
+                (\_ -> (B.pack [1], SignatureALG HashSHA256 PubKeyALG_RSA, ()))
+                cert
+  where
     t = timeConvert (Date 2020 January 1) :: DateTime
     dn = DistinguishedName [(getObjectID DnCommonName, asn1CharacterString UTF8 "x")]
     cert =
@@ -731,13 +745,6 @@ modifiedCertificate f = decodeSignedCertificate $ encodeASN1' DER $ f asn1
             dn
             (PubKeyRSA (RSA.PublicKey 1 0x7f 3))
             (Extensions Nothing)
-    encoded =
-        encodeSignedObject $
-            fst $
-                objectToSignedExact
-                    (\_ -> (B.pack [1], SignatureALG HashSHA256 PubKeyALG_RSA, ()))
-                    cert
-    asn1 = either (error . show) id $ decodeASN1' DER encoded
 
 isLeft' :: Either a b -> Bool
 isLeft' = either (const True) (const False)
@@ -748,6 +755,88 @@ property_signed_strict =
         && isLeft' (modifiedCertificate (++ [IntVal 1]))
         && isLeft' (modifiedCertificate (\l -> init l ++ [IntVal 1, End Sequence]))
         && isLeft' (modifiedCertificate (\l -> Start Set : init (drop 1 l) ++ [End Set]))
+
+-- | The DER encodings of the signed object, the signature algorithm and
+-- the signature of 'sampleCertificate', and their contents.
+sampleParts
+    :: ( (B.ByteString, B.ByteString)
+       , (B.ByteString, B.ByteString)
+       , (B.ByteString, B.ByteString)
+       )
+sampleParts = case B.unpack sampleCertificate of
+    0x30 : _ -> (value tbs, value alg, value sig)
+    _ -> error "sampleParts"
+  where
+    asn1 = either (error . show) id $ decodeASN1' DER sampleCertificate
+    (tbs, rest1) = splitASN1 (init (drop 1 asn1))
+    (alg, rest2) = splitASN1 rest1
+    (sig, _) = splitASN1 rest2
+    value l = let e = encodeASN1' DER l in (e, B.drop (B.length e - contentLength l) e)
+    contentLength l = B.length (encodeASN1' DER (contentsOf l))
+    contentsOf l@(Start _ : _) = init (drop 1 l)
+    contentsOf [BitString _] = []
+    contentsOf _ = []
+    splitASN1 (x@(Start _) : xs) = go (1 :: Int) [x] xs
+    splitASN1 (x : xs) = ([x], xs)
+    splitASN1 [] = ([], [])
+    go 0 acc xs = (reverse acc, xs)
+    go i acc (y : ys) = go (i + d y) (y : acc) ys
+    go _ acc [] = (reverse acc, [])
+    d (Start _) = 1
+    d (End _) = -1
+    d _ = 0
+
+-- | A DER header and contents.
+derTLV :: [Word8] -> B.ByteString -> B.ByteString
+derTLV tag body = B.pack (tag ++ derLength (B.length body)) <> body
+  where
+    derLength n
+        | n < 0x80 = [fromIntegral n]
+        | otherwise = let ls = bytesOf n in fromIntegral (0x80 .|. length ls) : ls
+
+-- | A header and contents with a length one octet longer than necessary.
+nonMinimalTLV :: [Word8] -> B.ByteString -> B.ByteString
+nonMinimalTLV tag body = B.pack (tag ++ fromIntegral (0x81 + length ls) : 0 : ls) <> body
+  where
+    ls = bytesOf (B.length body)
+
+bytesOf :: Int -> [Word8]
+bytesOf 0 = [0]
+bytesOf n = reverse (go n)
+  where
+    go 0 = []
+    go m = fromIntegral (m Bits..&. 0xff) : go (m `shiftR` 8)
+
+-- The signed bytes are taken as received, so a different encoding of the
+-- signed object changes them.
+property_signed_bytes_as_received :: Bool
+property_signed_bytes_as_received =
+    signedData sampleCertificate == Just tbs
+        && signedData nonMinimal == Just (nonMinimalTLV [0x30] tbsBody)
+        && signedData highTag == Just (derTLV [0x3f, 0x10] tbsBody)
+  where
+    ((tbs, tbsBody), (alg, _), (sig, _)) = sampleParts
+    nonMinimal = derTLV [0x30] (nonMinimalTLV [0x30] tbsBody <> alg <> sig)
+    highTag = derTLV [0x30] (derTLV [0x3f, 0x10] tbsBody <> alg <> sig)
+    signedData = either (const Nothing) (Just . getSignedData) . decodeSignedCertificate
+
+-- Everything not covered by the signature must be in DER.
+property_signed_envelope_der :: Bool
+property_signed_envelope_der =
+    not (isLeft' (decodeSignedCertificate (derTLV [0x30] (tbs <> alg <> sig))))
+        && all
+            (isLeft' . decodeSignedCertificate)
+            [ B.pack [0x30, 0x80] <> tbs <> alg <> sig <> B.pack [0, 0]
+            , B.pack [0, 0] <> sampleCertificate
+            , derTLV [0x30] (tbs <> alg <> derTLV [0x03] (B.cons 0x30 (B.drop 1 sigBody)))
+            , derTLV [0x30] (tbs <> nonMinimalTLV [0x30] algBody <> sig)
+            , derTLV [0x30] (tbs <> alg <> nonMinimalTLV [0x03] sigBody)
+            , nonMinimalTLV [0x30] (tbs <> alg <> sig)
+            , derTLV [0x3f, 0x10] (tbs <> alg <> sig)
+            , derTLV [0x30] (tbs <> derTLV [0x3f, 0x10] algBody <> sig)
+            ]
+  where
+    ((tbs, _), (alg, algBody), (sig, sigBody)) = sampleParts
 
 property_duplicate_extensions :: Bool
 property_duplicate_extensions =
@@ -1299,6 +1388,8 @@ main =
                     , testProperty "SAN keeps all name forms" property_san_keeps_names
                     , testProperty "lazy decode error" property_lazy_decode_error
                     , testProperty "signed object" property_signed_strict
+                    , testProperty "signed bytes as received" property_signed_bytes_as_received
+                    , testProperty "DER outside the signed object" property_signed_envelope_der
                     , testProperty "duplicate extensions" property_duplicate_extensions
                     , testProperty "RSA key trailing data" property_rsa_pubkey_trailing
                     , testProperty "PSS hash" property_pss_hash
