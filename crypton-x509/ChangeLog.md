@@ -1,5 +1,17 @@
 # ChangeLog for crypton-x509
 
+## 1.11.1
+
+The signed bytes of a signed object are taken from the input instead of
+being re-encoded, and everything the signature does not cover must be in
+DER.  Differently encoded copies of a certificate no longer keep a valid
+signature with a different fingerprint, and a malformed length no longer
+makes `getSignedData` throw.  Reported by José Lorenzo Rodríguez.
+
+* Take the signed bytes of a signed object as received
+* Require DER outside the signed part of a signed object
+* Read a signed object's values without copying them
+
 ## 1.11.0
 
 Certificates are represented without losing information: RSA-PSS
