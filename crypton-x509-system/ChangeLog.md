@@ -1,5 +1,10 @@
 # ChangeLog for crypton-x509-system
 
+## 1.10.3
+
+* Add getCachedSystemCertificateStore
+  [#65](https://github.com/kazu-yamamoto/crypton-certificate/pull/65)
+
 ## 1.10.2
 
 Support crypton-x509 1.11.
